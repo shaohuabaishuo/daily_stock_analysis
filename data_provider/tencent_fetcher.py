@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import random
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +22,7 @@ try:
 except ImportError:  # pragma: no cover - dependency is present in supported installs
     xcals = None
 
-from src.core.trading_calendar import get_market_now
+from src.core.trading_calendar import get_effective_trading_date, get_market_now
 from src.data.stock_index_loader import get_active_a_share_stock_codes
 
 from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, normalize_stock_code, is_bse_code
@@ -29,6 +30,13 @@ from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, normalize_stock
 logger = logging.getLogger(__name__)
 
 _MAX_KLINE_BARS = 800
+# Tencent caches K-line responses by the exact `param` value; rotate the
+# request key on every call so a snapshot captured earlier (for example before
+# the closing bar was finalised) is never replayed.
+_KLINE_CACHE_KEY_ATTEMPTS = 2
+_KLINE_CACHE_KEY_START_SHIFT_DAYS = 3650
+_KLINE_CACHE_KEY_COUNT_JITTER = 32
+_MIN_TENCENT_HISTORY_DATE = "1990-12-19"
 _QUOTE_BATCH_SIZE = 80
 _QUOTE_WORKERS = 4
 _MARKET_STATS_BUDGET_SECONDS = 25
@@ -54,7 +62,13 @@ class TencentFetcher(BaseFetcher):
     priority = 5
     allow_empty_daily_data = True
 
-    _KLINE_ENDPOINT = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+    _KLINE_ENDPOINTS = (
+        "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+        # The hosts below expose the same payload and share the same cache; they
+        # keep daily history reachable when the primary host throttles requests.
+        "https://ifzq.gtimg.cn/appstock/app/fqkline/get",
+        "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get",
+    )
     _QUOTE_ENDPOINT = "https://qt.gtimg.cn/q"
     _HTTP_TIMEOUT_SECONDS = 8
 
@@ -67,22 +81,13 @@ class TencentFetcher(BaseFetcher):
             raise DataFetchError(f"TencentFetcher unsupported stock code: {stock_code}")
 
         lookback = _estimate_lookback_days(start_date=start_date, end_date=end_date)
-        explicit_start = _format_tencent_date(start_date)
-        explicit_end = _format_tencent_date(end_date)
-        explicit_window = (
-            f"{explicit_start},{explicit_end}"
-            if explicit_start and explicit_end
-            else ","
+        rows = self._request_daily_rows(
+            stock_code=stock_code,
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            lookback=lookback,
         )
-        response = requests.get(
-            self._KLINE_ENDPOINT,
-            params={"param": f"{symbol},day,{explicit_window},{lookback},qfq"},
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json,text/plain,*/*"},
-            timeout=self._HTTP_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        rows = _extract_kline_rows(payload, symbol=symbol)
         if not rows:
             logger.info("TencentFetcher empty daily history for %s", stock_code)
             return _empty_daily_frame()
@@ -113,6 +118,86 @@ class TencentFetcher(BaseFetcher):
             )
             return _empty_daily_frame()
         return df
+
+    def _request_kline_response(self, param: str) -> requests.Response:
+        """Request a K-line payload, falling back across Tencent hosts."""
+        last_error: Optional[requests.RequestException] = None
+        for endpoint in self._KLINE_ENDPOINTS:
+            try:
+                response = requests.get(
+                    endpoint,
+                    params={"param": param},
+                    headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json,text/plain,*/*"},
+                    timeout=self._HTTP_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                return response
+            except requests.RequestException as exc:
+                last_error = exc
+                logger.debug(
+                    "Tencent K-line request failed on %s: %s",
+                    endpoint,
+                    type(exc).__name__,
+                )
+        if last_error is not None:
+            raise last_error
+        raise DataFetchError("TencentFetcher K-line request failed")
+
+    def _request_daily_rows(
+        self,
+        *,
+        stock_code: str,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        lookback: int,
+    ) -> list[dict[str, Any]]:
+        """Fetch K-line rows through a fresh cache key.
+
+        Tencent keys its K-line response cache on the exact ``param`` value, so
+        a deterministic request can replay a snapshot captured earlier (for
+        example during the session, before the closing bar was finalised).
+        Rotating a semantically inert start-date shift makes every call a cache
+        miss, and the latest-completed-session check retries once when the
+        returned history is still behind.
+        """
+        expected_last_date = _expected_latest_session(
+            start_date=start_date, end_date=end_date
+        )
+        used_shifts: set[int] = set()
+        rows: list[dict[str, Any]] = []
+        latest_date: Optional[str] = None
+        for attempt in range(_KLINE_CACHE_KEY_ATTEMPTS):
+            start_shift_days = _next_start_shift(used_shifts)
+            used_shifts.add(start_shift_days)
+            param = _build_kline_param(
+                symbol=symbol,
+                start_date=start_date,
+                end_date=end_date,
+                lookback=lookback,
+                start_shift_days=start_shift_days,
+            )
+            response = self._request_kline_response(param)
+            rows = _extract_kline_rows(response.json(), symbol=symbol)
+            if not rows or expected_last_date is None:
+                return rows
+            latest_date = _last_returned_date(rows)
+            if latest_date is None or latest_date >= expected_last_date:
+                return rows
+            logger.info(
+                "TencentFetcher stale cached daily history for %s: latest=%s expected=%s attempt=%d",
+                stock_code,
+                latest_date,
+                expected_last_date,
+                attempt + 1,
+            )
+        logger.warning(
+            "TencentFetcher daily history behind latest session for %s: latest=%s expected=%s; returning empty for fallback",
+            stock_code,
+            latest_date or "none",
+            expected_last_date,
+        )
+        return []
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         normalized = df.copy()
@@ -331,6 +416,73 @@ def _estimate_lookback_days(*, start_date: str, end_date: str) -> int:
         calendar_days = 90
     # Trading days are sparse over calendar days; add margin for holidays/suspensions.
     return max(30, min(_MAX_KLINE_BARS, int(calendar_days * 1.8) + 20))
+
+
+def _next_start_shift(used: set[int]) -> int:
+    while True:
+        shift = random.randint(1, _KLINE_CACHE_KEY_START_SHIFT_DAYS)
+        if shift not in used:
+            return shift
+
+
+def _jitter_lookback(lookback: int) -> int:
+    room = _MAX_KLINE_BARS - lookback
+    if room <= 0:
+        return lookback
+    return lookback + random.randint(1, min(room, _KLINE_CACHE_KEY_COUNT_JITTER))
+
+
+def _build_kline_param(
+    *,
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    lookback: int,
+    start_shift_days: int,
+) -> str:
+    """Build a cache-busting K-line param without changing the requested window.
+
+    Tencent returns the latest ``count`` bars inside the requested range, so
+    asking from an earlier start date only adds older bars that are filtered
+    out locally; the bars ending at ``end_date`` are unchanged.
+    """
+    explicit_start = _format_tencent_date(start_date)
+    explicit_end = _format_tencent_date(end_date)
+    shifted_start = _shift_date(explicit_start, -start_shift_days)
+    explicit_window = (
+        f"{shifted_start},{explicit_end}"
+        if shifted_start and explicit_end
+        else ","
+    )
+    return f"{symbol},day,{explicit_window},{_jitter_lookback(lookback)},qfq"
+
+
+def _shift_date(date_text: Optional[str], days: int) -> Optional[str]:
+    if not date_text:
+        return None
+    try:
+        shifted = datetime.strptime(date_text, "%Y-%m-%d") + timedelta(days=days)
+    except ValueError:
+        return None
+    return max(shifted.strftime("%Y-%m-%d"), _MIN_TENCENT_HISTORY_DATE)
+
+
+def _expected_latest_session(*, start_date: str, end_date: str) -> Optional[str]:
+    """Return the latest completed session when the requested window needs it."""
+    try:
+        expected = get_effective_trading_date("cn")
+        start = datetime.strptime(start_date, "%Y-%m-%d").date()
+        end = datetime.strptime(end_date, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+    if start <= expected <= end:
+        return expected.isoformat()
+    return None
+
+
+def _last_returned_date(rows: list[dict[str, Any]]) -> Optional[str]:
+    dates = [str(row["date"]) for row in rows if row.get("date")]
+    return max(dates) if dates else None
 
 
 def _empty_daily_frame() -> pd.DataFrame:

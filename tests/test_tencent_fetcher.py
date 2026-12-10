@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -50,6 +50,28 @@ def _quote_response(body):
 def _set_market_roster(monkeypatch, codes):
     monkeypatch.setattr(tencent_fetcher, "get_market_now", lambda _: datetime(2026, 12, 7, 16))
     monkeypatch.setattr(tencent_fetcher, "get_active_a_share_stock_codes", lambda: tuple(codes))
+
+
+def _kline_param_fields(captured) -> list[str]:
+    param = captured["params"]["param"]
+    fields = param.split(",")
+    assert len(fields) == 6, param
+    assert fields[1] == "day"
+    assert fields[5] == "qfq"
+    return fields
+
+
+def _kline_payload(symbol: str, rows: list[list[str]]) -> MagicMock:
+    response = MagicMock()
+    response.json.return_value = {"data": {symbol: {"qfqday": rows}}}
+    return response
+
+
+def _daily_rows(*dates: str, close: str = "10.00") -> list[list[str]]:
+    return [
+        [day, "10.00", close, "10.50", "9.90", "1000", "10000"]
+        for day in dates
+    ]
 
 
 def test_tencent_market_stats_runs_last_and_aggregates_exchange_quotes(monkeypatch):
@@ -337,8 +359,12 @@ def test_tencent_fetcher_parses_qfq_daily_response() -> None:
         df = fetcher.get_daily_data("000001", start_date="2026-05-01", end_date="2026-05-10")
 
     assert captured["url"] == "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-    assert captured["params"]["param"].startswith("sz000001,day,2026-05-01,2026-05-10,")
-    assert captured["params"]["param"].endswith(",qfq")
+    fields = _kline_param_fields(captured)
+    assert fields[0] == "sz000001"
+    assert fields[3] == "2026-05-10"
+    # Start is rotated earlier to bypass Tencent's param-keyed response cache.
+    assert fields[2] < "2026-05-01"
+    assert 30 <= int(fields[4]) <= 800
     assert list(df.columns) == [
         "date",
         "open",
@@ -389,8 +415,11 @@ def test_tencent_fetcher_requests_explicit_historical_date_window() -> None:
         df = fetcher.get_daily_data("000001", start_date="2020-05-01", end_date="2020-05-31")
 
     assert captured["url"] == "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-    assert ",day,2020-05-01,2020-05-31," in captured["params"]["param"]
-    assert captured["params"]["param"].endswith(",qfq")
+    fields = _kline_param_fields(captured)
+    assert fields[0] == "sz000001"
+    assert fields[3] == "2020-05-31"
+    assert fields[2] < "2020-05-01"
+    assert 30 <= int(fields[4]) <= 800
     assert len(df) == 1
     assert float(df.iloc[0]["close"]) == 8.2
     assert float(df.iloc[0]["volume"]) == 500000.0
@@ -438,6 +467,148 @@ def test_tencent_fetcher_returns_empty_frame_for_empty_history() -> None:
     assert df.empty
 
 
+def test_build_kline_param_shifts_start_without_changing_end(monkeypatch) -> None:
+    monkeypatch.setattr(tencent_fetcher.random, "randint", lambda low, high: low)
+
+    param = tencent_fetcher._build_kline_param(
+        symbol="sh601668",
+        start_date="2026-12-05",
+        end_date="2026-12-10",
+        lookback=30,
+        start_shift_days=10,
+    )
+
+    assert param == "sh601668,day,2026-11-25,2026-12-10,31,qfq"
+
+
+def test_tencent_fetcher_retries_stale_history_with_a_new_cache_key(monkeypatch) -> None:
+    monkeypatch.setattr(
+        tencent_fetcher, "get_effective_trading_date", lambda _market: date(2026, 12, 10)
+    )
+    randoms = iter([1, 7, 9, 11])
+    monkeypatch.setattr(tencent_fetcher.random, "randint", lambda low, high: next(randoms))
+    stale = _kline_payload(
+        "sh601668", _daily_rows("2026-12-07", "2026-12-08", "2026-12-09")
+    )
+    fresh = _kline_payload(
+        "sh601668", _daily_rows("2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10")
+    )
+    params: list[str] = []
+
+    def fake_get(url, **kwargs):
+        params.append(kwargs["params"]["param"])
+        return stale if len(params) == 1 else fresh
+
+    with patch("data_provider.tencent_fetcher.requests.get", fake_get):
+        df = TencentFetcher().get_daily_data(
+            "601668", start_date="2026-12-05", end_date="2026-12-10"
+        )
+
+    assert len(params) == 2
+    assert params[0] != params[1]
+    assert pd.Timestamp(df.iloc[-1]["date"]).strftime("%Y-%m-%d") == "2026-12-10"
+
+
+def test_tencent_fetcher_rotates_cache_key_between_identical_fetches(monkeypatch) -> None:
+    monkeypatch.setattr(
+        tencent_fetcher, "get_effective_trading_date", lambda _market: date(2026, 12, 10)
+    )
+    randoms = iter([1, 7, 9, 11])
+    monkeypatch.setattr(tencent_fetcher.random, "randint", lambda low, high: next(randoms))
+    response = _kline_payload("sh601668", _daily_rows("2026-12-09", "2026-12-10"))
+    params: list[str] = []
+
+    def fake_get(url, **kwargs):
+        params.append(kwargs["params"]["param"])
+        return response
+
+    fetcher = TencentFetcher()
+    with patch("data_provider.tencent_fetcher.requests.get", fake_get):
+        first = fetcher.get_daily_data(
+            "601668", start_date="2026-12-05", end_date="2026-12-10"
+        )
+        second = fetcher.get_daily_data(
+            "601668", start_date="2026-12-05", end_date="2026-12-10"
+        )
+
+    assert len(params) == 2
+    assert params[0] != params[1]
+    assert not first.empty
+    assert not second.empty
+
+
+def test_tencent_fetcher_falls_back_to_next_host(monkeypatch) -> None:
+    monkeypatch.setattr(
+        tencent_fetcher, "get_effective_trading_date", lambda _market: date(2026, 12, 10)
+    )
+    randoms = iter([1, 7])
+    monkeypatch.setattr(tencent_fetcher.random, "randint", lambda low, high: next(randoms))
+    response = _kline_payload("sh601668", _daily_rows("2026-12-09", "2026-12-10"))
+    hosts: list[str] = []
+
+    def fake_get(url, **kwargs):
+        hosts.append(url)
+        if url == TencentFetcher._KLINE_ENDPOINTS[0]:
+            raise ReadTimeout("throttled")
+        return response
+
+    with patch("data_provider.tencent_fetcher.requests.get", fake_get):
+        df = TencentFetcher().get_daily_data(
+            "601668", start_date="2026-12-05", end_date="2026-12-10"
+        )
+
+    assert hosts == list(TencentFetcher._KLINE_ENDPOINTS[:2])
+    assert pd.Timestamp(df.iloc[-1]["date"]).strftime("%Y-%m-%d") == "2026-12-10"
+
+
+def test_tencent_fetcher_returns_empty_when_retry_stays_behind(
+    monkeypatch, caplog,
+) -> None:
+    monkeypatch.setattr(
+        tencent_fetcher, "get_effective_trading_date", lambda _market: date(2026, 12, 10)
+    )
+    randoms = iter([1, 7, 9, 11])
+    monkeypatch.setattr(tencent_fetcher.random, "randint", lambda low, high: next(randoms))
+    stale = _kline_payload("sh601668", _daily_rows("2026-12-08", "2026-12-09"))
+    params: list[str] = []
+
+    def fake_get(url, **kwargs):
+        params.append(kwargs["params"]["param"])
+        return stale
+
+    with caplog.at_level("WARNING"):
+        with patch("data_provider.tencent_fetcher.requests.get", fake_get):
+            df = TencentFetcher().get_daily_data(
+                "601668", start_date="2026-12-05", end_date="2026-12-10"
+            )
+
+    assert len(params) == 2
+    assert df.empty
+    assert "returning empty for fallback" in caplog.text
+
+
+def test_tencent_fetcher_does_not_retry_historical_windows(monkeypatch) -> None:
+    monkeypatch.setattr(
+        tencent_fetcher, "get_effective_trading_date", lambda _market: date(2026, 12, 10)
+    )
+    randoms = iter([1, 7])
+    monkeypatch.setattr(tencent_fetcher.random, "randint", lambda low, high: next(randoms))
+    response = _kline_payload("sz000001", _daily_rows("2026-05-06", "2026-05-07"))
+    params: list[str] = []
+
+    def fake_get(url, **kwargs):
+        params.append(kwargs["params"]["param"])
+        return response
+
+    with patch("data_provider.tencent_fetcher.requests.get", fake_get):
+        df = TencentFetcher().get_daily_data(
+            "000001", start_date="2026-05-01", end_date="2026-05-10"
+        )
+
+    assert len(params) == 1
+    assert pd.Timestamp(df.iloc[-1]["date"]).strftime("%Y-%m-%d") == "2026-05-07"
+
+
 def test_tencent_fetcher_keeps_short_history_when_cap_not_hit() -> None:
     payload = {
         "data": {
@@ -466,7 +637,10 @@ def test_tencent_fetcher_keeps_short_history_when_cap_not_hit() -> None:
     with patch("data_provider.tencent_fetcher.requests.get", fake_get):
         df = TencentFetcher().get_daily_data("000001", start_date="2020-01-01", end_date="2026-05-10")
 
-    assert ",day,2020-01-01,2026-05-10,800,qfq" in captured["params"]["param"]
+    fields = _kline_param_fields(captured)
+    assert fields[3] == "2026-05-10"
+    assert fields[2] < "2020-01-01"
+    assert int(fields[4]) == 800
     assert len(df) == 2
     assert float(df.iloc[0]["close"]) == 10.5
 
@@ -502,12 +676,19 @@ def test_tencent_fetcher_keeps_near_cap_short_history_for_new_listing() -> None:
     with patch("data_provider.tencent_fetcher.requests.get", fake_get):
         df = TencentFetcher().get_daily_data("000001", start_date="2020-01-01", end_date="2026-05-10")
 
-    assert ",day,2020-01-01,2026-05-10,800,qfq" in captured["params"]["param"]
+    fields = _kline_param_fields(captured)
+    assert fields[3] == "2026-05-10"
+    assert fields[2] < "2020-01-01"
+    assert int(fields[4]) == 800
     assert len(df) == 799
     assert float(df.iloc[0]["close"]) == 10.5
 
 
-def test_tencent_fetcher_keeps_capped_history_when_start_is_weekend() -> None:
+def test_tencent_fetcher_keeps_capped_history_when_start_is_weekend(monkeypatch) -> None:
+    # Keep the freshness expectation deterministic regardless of the real date.
+    monkeypatch.setattr(
+        tencent_fetcher, "get_effective_trading_date", lambda _market: date(2024, 3, 1)
+    )
     rows = [
         [
             day.strftime("%Y-%m-%d"),
@@ -538,7 +719,10 @@ def test_tencent_fetcher_keeps_capped_history_when_start_is_weekend() -> None:
     with patch("data_provider.tencent_fetcher.requests.get", fake_get):
         df = TencentFetcher().get_daily_data("000001", start_date="2024-03-02", end_date="2027-05-10")
 
-    assert ",day,2024-03-02,2027-05-10,800,qfq" in captured["params"]["param"]
+    fields = _kline_param_fields(captured)
+    assert fields[3] == "2027-05-10"
+    assert fields[2] < "2024-03-02"
+    assert int(fields[4]) == 800
     assert len(df) == 800
     assert pd.Timestamp(df.iloc[0]["date"]).strftime("%Y-%m-%d") == "2024-03-04"
 
@@ -574,7 +758,10 @@ def test_tencent_fetcher_rejects_capped_incomplete_history() -> None:
     with patch("data_provider.tencent_fetcher.requests.get", fake_get):
         df = TencentFetcher().get_daily_data("000001", start_date="2020-01-01", end_date="2026-05-10")
 
-    assert ",day,2020-01-01,2026-05-10,800,qfq" in captured["params"]["param"]
+    fields = _kline_param_fields(captured)
+    assert fields[3] == "2026-05-10"
+    assert fields[2] < "2020-01-01"
+    assert int(fields[4]) == 800
     assert df.empty
 
 
