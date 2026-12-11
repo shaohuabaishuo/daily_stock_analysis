@@ -14,7 +14,11 @@ import pandas as pd
 
 import src.services.screening.daily as screening_daily
 from data_provider.base import DataFetchError
-from data_provider.baostock_fetcher import BAOSTOCK_SESSION_LOCK, BaostockFetcher
+from data_provider.baostock_fetcher import (
+    BAOSTOCK_SESSION_LOCK,
+    BaostockFetcher,
+    baostock_socket_io_guard,
+)
 from src.core.stock_execution_context import StockCancellationToken, set_current_stock_cancellation
 
 
@@ -1121,6 +1125,97 @@ class TestBaostockFetcher(unittest.TestCase):
 
         self.assertLess(elapsed, 0.8)
         self.assertEqual(login_calls, 0)
+
+    def test_guarded_socket_connect_accepts_sdk_api_key_and_preserves_server_selection(self) -> None:
+        """baostock.login() calls connect(self, api_key); the guard must not raise TypeError."""
+        import baostock.common.contants as bs_cons
+        import baostock.common.context as bs_context
+        import baostock.util.socketutil as bs_sock
+
+        class _FakeSocket:
+            def __init__(self) -> None:
+                self.connected_to = None
+                self.timeout = None
+
+            def settimeout(self, value: float) -> None:
+                self.timeout = value
+
+            def connect(self, address) -> None:
+                self.connected_to = address
+
+            def shutdown(self, _how) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class _FakeSocketModule:
+            def __init__(self) -> None:
+                self.sockets: list[_FakeSocket] = []
+
+            def socket(self, *_args, **_kwargs) -> _FakeSocket:
+                sock = _FakeSocket()
+                self.sockets.append(sock)
+                return sock
+
+        fake_socket_module = _FakeSocketModule()
+        with patch.object(bs_context, "default_socket", None, create=True), patch.object(
+            bs_sock, "socket", fake_socket_module
+        ):
+            with baostock_socket_io_guard(rpc_timeout_seconds=5.0):
+                # Exactly the bound call shape used by baostock.login(): connect(self, apiKey).
+                bs_sock.SocketUtil().connect("0")
+                bs_sock.SocketUtil().connect("bs-regression-key")
+
+        self.assertEqual(len(fake_socket_module.sockets), 2)
+        self.assertEqual(
+            fake_socket_module.sockets[0].connected_to,
+            (bs_cons.BAOSTOCK_SERVER_IP, bs_cons.BAOSTOCK_SERVER_PORT),
+        )
+        self.assertEqual(
+            fake_socket_module.sockets[1].connected_to,
+            (bs_cons.BAOSTOCK_VIP_SERVER_IP, bs_cons.BAOSTOCK_SERVER_PORT),
+        )
+        self.assertTrue(all(sock.timeout is not None for sock in fake_socket_module.sockets))
+
+    def test_guarded_socket_connect_timeout_and_cancel_skip_socket_creation(self) -> None:
+        """The guard's timeout/cancel short-circuits must run before any socket is created."""
+        import baostock.common.context as bs_context
+        import baostock.util.socketutil as bs_sock
+
+        class _FakeSocketModule:
+            def __init__(self) -> None:
+                self.created = 0
+
+            def socket(self, *_args, **_kwargs):
+                self.created += 1
+                raise AssertionError("guarded connect must not create a socket after abort")
+
+        fake_socket_module = _FakeSocketModule()
+        with patch.object(bs_context, "default_socket", "stale", create=True), patch.object(
+            bs_sock, "socket", fake_socket_module
+        ):
+            with baostock_socket_io_guard(
+                rpc_timeout_seconds=5.0, deadline=time.monotonic() - 1.0
+            ) as timeout_guard:
+                bs_sock.SocketUtil().connect("0")
+                self.assertTrue(timeout_guard.is_aborted)
+                self.assertIsInstance(timeout_guard.io_error, TimeoutError)
+                self.assertIn("timed out", str(timeout_guard.io_error))
+                self.assertIsNone(bs_context.default_socket)
+
+            cancel_event = threading.Event()
+            cancel_event.set()
+            with baostock_socket_io_guard(
+                rpc_timeout_seconds=5.0, cancel_event=cancel_event
+            ) as cancel_guard:
+                bs_sock.SocketUtil().connect("0")
+                self.assertTrue(cancel_guard.is_aborted)
+                self.assertIsInstance(cancel_guard.io_error, TimeoutError)
+                self.assertIn("cancelled", str(cancel_guard.io_error))
+                self.assertIsNone(bs_context.default_socket)
+
+        self.assertEqual(fake_socket_module.created, 0)
 
 
 if __name__ == "__main__":
