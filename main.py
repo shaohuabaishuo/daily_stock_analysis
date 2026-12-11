@@ -406,6 +406,8 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --schedule         # 启用定时任务模式
   python main.py --market-review    # 仅运行大盘复盘
   python main.py --etf-rotation     # ETF 轮动：最新信号 + 规则回测报告
+  python main.py --gold-assessment  # 黄金走势评估：评分 + 报告 + 回测汇总
+  python main.py --gold-outcomes    # 评估历史黄金信号的 5/20/60 日结果
         '''
     )
 
@@ -577,6 +579,26 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         '--etf-rotation',
         action='store_true',
         help='运行 ETF 轮动：输出最新调仓信号与规则回测报告（不调用 LLM，配置见 ETF_ROTATION_*）'
+    )
+
+    # === Gold Assessment ===
+    parser.add_argument(
+        '--gold-assessment',
+        action='store_true',
+        help='运行黄金走势评估：518880 + 现货金，输出评分、报告与回测汇总（不调用 LLM）'
+    )
+
+    parser.add_argument(
+        '--gold-as-of',
+        type=str,
+        default=None,
+        help='补跑/回放指定交易日（YYYY-MM-DD），仅与 --gold-assessment / --gold-outcomes 配合使用'
+    )
+
+    parser.add_argument(
+        '--gold-outcomes',
+        action='store_true',
+        help='评估历史黄金信号的 5/20/60 交易日结果（可配合 --gold-as-of）'
     )
 
     return parser.parse_args(argv)
@@ -1931,7 +1953,8 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
     ``--stocks``/``STOCK_LIST`` tokens nor refresh the stock-index registry
     before the mode dispatch, otherwise an unsupported index token would
     wrongly block a run that never consumes it. Covered modes:
-    ``--backtest``, ``--market-review``, ``--etf-rotation``, ``--serve-only``/``--webui-only``,
+    ``--backtest``, ``--market-review``, ``--etf-rotation``,
+    ``--gold-assessment``/``--gold-outcomes``, ``--serve-only``/``--webui-only``,
     ``--portfolio`` (any value) and ``--schedule``/``config.schedule_enabled``.
     ``--serve`` (not serve-only) and plain one-shot runs still consume the
     stock list and stay outside the guard. The webui-only flag is read
@@ -1941,6 +1964,8 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
     return bool(
         getattr(args, "backtest", False)
         or getattr(args, "etf_rotation", False)
+        or getattr(args, "gold_assessment", False)
+        or getattr(args, "gold_outcomes", False)
         or getattr(args, "market_review", False)
         or getattr(args, "serve_only", False)
         or getattr(args, "webui_only", False)
@@ -2041,6 +2066,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if getattr(args, "json", False) and not getattr(args, "doctor", False):
         print("ERROR: --json 必须与 --doctor 配合使用", file=sys.stderr)
         return 2
+    if getattr(args, "gold_as_of", None) and not (
+        getattr(args, "gold_assessment", False) or getattr(args, "gold_outcomes", False)
+    ):
+        print("ERROR: --gold-as-of 必须与 --gold-assessment 或 --gold-outcomes 配合使用", file=sys.stderr)
+        return 2
     doctor_mode = bool(getattr(args, "doctor", False))
     doctor_json_mode = bool(doctor_mode and getattr(args, "json", False))
     if doctor_mode:
@@ -2053,6 +2083,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ("schedule", "--schedule"),
                 ("market_review", "--market-review"),
                 ("etf_rotation", "--etf-rotation"),
+                ("gold_assessment", "--gold-assessment"),
+                ("gold_outcomes", "--gold-outcomes"),
             )
             if getattr(args, attr, False)
         ]
@@ -2336,6 +2368,48 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "ETF rotation completed: as_of=%s target=%s failed=%s",
                 f"{report.as_of:%Y-%m-%d}", report.target_weights, list(report.failed_codes),
             )
+            return 0
+
+        # 模式0.6: 黄金走势评估（确定性规则，不调用 LLM）
+        if getattr(args, 'gold_assessment', False) or getattr(args, 'gold_outcomes', False):
+            raw_gold_as_of = getattr(args, 'gold_as_of', None)
+            gold_as_of = None
+            if raw_gold_as_of:
+                try:
+                    gold_as_of = datetime.strptime(raw_gold_as_of, '%Y-%m-%d').date()
+                except ValueError:
+                    logger.error("Invalid --gold-as-of date %r; expected YYYY-MM-DD", raw_gold_as_of)
+                    return 2
+            if getattr(args, 'gold_assessment', False) and not getattr(config, 'gold_assessment_enabled', True):
+                logger.error("GOLD_ASSESSMENT_ENABLED=false; refusing to run --gold-assessment")
+                return 1
+            if getattr(args, 'gold_outcomes', False):
+                from src.services.gold_assessment_service import run_gold_outcomes
+
+                outcome_result = run_gold_outcomes(config, as_of=gold_as_of)
+                summary = outcome_result.get("summary") or {}
+                logger.info(
+                    "Gold outcomes completed: updated=%s skipped=%s completed=%s",
+                    outcome_result.get("updated"),
+                    outcome_result.get("skipped"),
+                    summary.get("total_completed"),
+                )
+            if getattr(args, 'gold_assessment', False):
+                from src.services.gold_assessment_service import run_gold_assessment
+
+                gold_report = run_gold_assessment(
+                    config,
+                    as_of=gold_as_of,
+                    send_notification=not args.no_notify,
+                )
+                logger.info(
+                    "Gold assessment completed: as_of=%s action=%s score=%s confidence=%s paths=%s",
+                    gold_report.assessment.as_of,
+                    gold_report.assessment.action,
+                    gold_report.assessment.score,
+                    gold_report.assessment.confidence,
+                    gold_report.report_paths,
+                )
             return 0
 
         # 模式1: 仅大盘复盘

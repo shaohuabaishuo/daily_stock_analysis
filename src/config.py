@@ -1687,6 +1687,16 @@ class Config:
     etf_rotation_scoring_mode: str = "return"
     etf_rotation_weighting: str = "equal"
     etf_rotation_vol_lookback_days: int = 20
+
+    # === 黄金走势评估配置（仅 --gold-assessment / --gold-outcomes 使用）===
+    # 规则说明见 docs/gold-assessment.md；不配置时使用默认值即可运行
+    gold_assessment_enabled: bool = True
+    gold_assessment_fetch_timeout_seconds: int = 20
+    gold_assessment_total_budget_seconds: int = 45
+    gold_assessment_history_years: int = 12
+    gold_assessment_cost_bps: float = 8.0
+    gold_assessment_min_hold_days: int = 0
+    gold_assessment_backtest_enabled: bool = True
     
     # === 日志配置 ===
     log_dir: str = "./logs"  # 日志文件目录
@@ -2733,6 +2743,30 @@ class Config:
             etf_rotation_vol_lookback_days=parse_env_int(
                 os.getenv('ETF_ROTATION_VOL_LOOKBACK_DAYS'), 20,
                 field_name='ETF_ROTATION_VOL_LOOKBACK_DAYS', minimum=2, maximum=500,
+            ),
+            gold_assessment_enabled=os.getenv('GOLD_ASSESSMENT_ENABLED', 'true').lower() == 'true',
+            gold_assessment_fetch_timeout_seconds=parse_env_int(
+                os.getenv('GOLD_ASSESSMENT_FETCH_TIMEOUT_SECONDS'), 20,
+                field_name='GOLD_ASSESSMENT_FETCH_TIMEOUT_SECONDS', minimum=1, maximum=120,
+            ),
+            gold_assessment_total_budget_seconds=parse_env_int(
+                os.getenv('GOLD_ASSESSMENT_TOTAL_BUDGET_SECONDS'), 45,
+                field_name='GOLD_ASSESSMENT_TOTAL_BUDGET_SECONDS', minimum=1, maximum=300,
+            ),
+            gold_assessment_history_years=parse_env_int(
+                os.getenv('GOLD_ASSESSMENT_HISTORY_YEARS'), 12,
+                field_name='GOLD_ASSESSMENT_HISTORY_YEARS', minimum=2, maximum=30,
+            ),
+            gold_assessment_cost_bps=parse_env_float(
+                os.getenv('GOLD_ASSESSMENT_COST_BPS'), 8.0,
+                field_name='GOLD_ASSESSMENT_COST_BPS', minimum=0.0, maximum=500.0,
+            ),
+            gold_assessment_min_hold_days=parse_env_int(
+                os.getenv('GOLD_ASSESSMENT_MIN_HOLD_DAYS'), 0,
+                field_name='GOLD_ASSESSMENT_MIN_HOLD_DAYS', minimum=0, maximum=250,
+            ),
+            gold_assessment_backtest_enabled=(
+                os.getenv('GOLD_ASSESSMENT_BACKTEST_ENABLED', 'true').lower() == 'true'
             ),
             log_dir=os.getenv('LOG_DIR', './logs'),
             log_level=os.getenv('LOG_LEVEL', 'INFO'),
