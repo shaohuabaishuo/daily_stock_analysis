@@ -1208,6 +1208,123 @@ class DecisionSignalOutcomeRecord(Base):
     )
 
 
+class GoldAssessmentRecord(Base):
+    """Daily deterministic gold assessment for 518880 (gold-trend-v1)."""
+
+    __tablename__ = 'gold_assessments'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    assessment_date = Column(Date, nullable=False, index=True)
+    instrument = Column(String(16), nullable=False, default='518880', index=True)
+    market = Column(String(8), nullable=False, default='cn')
+    horizon = Column(String(16), nullable=False, default='medium', index=True)
+    engine_version = Column(String(32), nullable=False, index=True)
+    status = Column(String(24), nullable=False, index=True)
+    action = Column(String(16), nullable=False, index=True)
+    score = Column(Integer)
+    confidence = Column(Integer)
+    regime = Column(String(16), index=True)
+    close_price = Column(Float)
+    xauusd = Column(Float)
+    usdcny = Column(Float)
+    cny_per_gram = Column(Float)
+    sge_cny_per_gram = Column(Float)
+    invalidation_price = Column(Float)
+    stop_loss = Column(Float)
+    target_price = Column(Float)
+    inputs_hash = Column(String(64), index=True)
+    factors_json = Column(Text)
+    data_quality_json = Column(Text)
+    backtest_json = Column(Text)
+    report_path = Column(String(255))
+    created_at = Column(DateTime, default=utc_naive_now)
+    updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
+
+    __table_args__ = (
+        UniqueConstraint(
+            'assessment_date',
+            'instrument',
+            'horizon',
+            'engine_version',
+            name='uix_gold_assessment_key',
+        ),
+        Index('ix_gold_assessment_date_instrument', 'assessment_date', 'instrument'),
+    )
+
+
+class GoldAssessmentOutcomeRecord(Base):
+    """Forward 5/20/60-day outcome attached to one gold assessment."""
+
+    __tablename__ = 'gold_assessment_outcomes'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    assessment_id = Column(
+        Integer,
+        ForeignKey('gold_assessments.id'),
+        nullable=False,
+        index=True,
+    )
+    horizon = Column(String(16), nullable=False, index=True)
+    engine_version = Column(String(32), nullable=False, index=True)
+    eval_status = Column(String(24), nullable=False, default='unable', index=True)
+    outcome = Column(String(16), index=True)
+    direction_expected = Column(String(16), index=True)
+    direction_correct = Column(Boolean)
+    unable_reason = Column(String(64), index=True)
+    anchor_date = Column(Date, index=True)
+    eval_window_days = Column(Integer)
+    start_price = Column(Float)
+    end_close = Column(Float)
+    max_high = Column(Float)
+    min_low = Column(Float)
+    return_pct = Column(Float)
+    xau_return_pct = Column(Float)
+    fx_return_pct = Column(Float)
+    created_at = Column(DateTime, default=utc_naive_now)
+    updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
+
+    __table_args__ = (
+        UniqueConstraint(
+            'assessment_id',
+            'horizon',
+            'engine_version',
+            name='uix_gold_assessment_outcome_key',
+        ),
+        Index(
+            'ix_gold_assessment_outcome_status',
+            'engine_version',
+            'horizon',
+            'eval_status',
+        ),
+    )
+
+
+class MacroDailySeriesRecord(Base):
+    """Daily non-equity market series (XAU, SGE, FX, rates, SPDR)."""
+
+    __tablename__ = 'macro_daily_series'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    series_key = Column(String(32), nullable=False, index=True)
+    series_date = Column(Date, nullable=False, index=True)
+    open = Column(Float)
+    high = Column(Float)
+    low = Column(Float)
+    close = Column(Float)
+    volume = Column(Float)
+    amount = Column(Float)
+    unit = Column(String(24))
+    source = Column(String(64))
+    metadata_json = Column(Text)
+    created_at = Column(DateTime, default=utc_naive_now)
+    updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
+
+    __table_args__ = (
+        UniqueConstraint('series_key', 'series_date', name='uix_macro_series_key_date'),
+        Index('ix_macro_series_key_date', 'series_key', 'series_date'),
+    )
+
+
 class DecisionSignalFeedbackRecord(Base):
     """Latest user feedback for a decision signal."""
 
